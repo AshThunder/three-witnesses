@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { ChevronRight, Play, RotateCcw } from "lucide-react";
 import { buildStreamUrl } from "@/lib/stream-url";
+import { saveRunLocally } from "@/lib/run-store";
 import type { CheckerVersion, HealthInfo, RunMode, RunResult, Scenario } from "@/lib/types";
 import { EventFeed, type FeedEvent } from "./EventFeed";
 import { Statement } from "./Statement";
@@ -65,6 +66,7 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
     es.addEventListener("run_completed", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as RunResult;
       setActiveRun(data);
+      saveRunLocally(data);
       push(
         "done",
         data.stats.mismatches + (data.stats.mismatches === 1 ? " mismatch" : " mismatches") + " across " + data.stats.total_rows + (data.stats.total_rows === 1 ? " record" : " records"),
