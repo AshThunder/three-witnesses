@@ -68,7 +68,7 @@ async def execute_run(
     engine = create_run_engine()
     scenario = seed_scenario(engine, scenario_id)
     before_snapshot = snapshot_db(engine)
-    state = RunState(engine=engine, emit=emit)
+    state = RunState(engine=engine, emit=emit, cascade_deletes=dict(scenario.cascade_deletes))
 
     if mode == "live":
         model: object = resolve_live_model_name()
