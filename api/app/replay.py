@@ -2,8 +2,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-EVIDENCE_DIR = ROOT_DIR / "evidence"
+_HERE = Path(__file__).resolve()
+# Local checkout: <repo>/evidence. On Vercel the Python service root is api/, so the
+# repo-level evidence folder is not bundled; api/evidence holds a copy of it.
+_CANDIDATES = [_HERE.parents[2] / "evidence", _HERE.parents[1] / "evidence"]
+EVIDENCE_DIR = next((c for c in _CANDIDATES if c.is_dir()), _CANDIDATES[0])
+ROOT_DIR = EVIDENCE_DIR.parent
 FIXTURES_DIR = EVIDENCE_DIR / "fixtures"
 
 

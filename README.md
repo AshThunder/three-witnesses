@@ -1,4 +1,8 @@
-# Three Witnesses (placeholder name)
+# Three Witnesses
+
+Live demo: https://three-witnesses.vercel.app (replay mode is the default and needs no API key)
+
+Source: https://github.com/AshThunder/three-witnesses
 
 Compare three accounts of a single AI agent run inside one Sentry distributed trace:
 
@@ -24,6 +28,10 @@ pnpm dev
 ```
 
 Open `http://localhost:3000`. Replay mode is the default and needs no API key.
+
+## Deployment
+
+One Vercel project serves both halves with [Vercel Services](https://vercel.com/docs/services): `web/` (Next.js) and `api/` (FastAPI as a Python function). `vercel.json` routes `/api/*` to the backend and everything else to the frontend, so the browser talks to one origin. Because the backend service root is `api/`, the recorded runs it replays are bundled from `api/evidence/`, a copy of the top level of `evidence/` and `evidence/fixtures/`. If you change a recorded run, copy it to both places.
 
 ## Architecture
 
