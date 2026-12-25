@@ -10,6 +10,15 @@ import { EventFeed, type FeedEvent } from "./EventFeed";
 import { Statement } from "./Statement";
 import { WitnessTable } from "./WitnessTable";
 
+interface RunError {
+  message: string;
+  detail?: string;
+  runId?: string;
+  toolCallsCompleted?: number;
+  traceUrl?: string | null;
+  offerReplay: boolean;
+}
+
 interface RunConsoleProps {
   scenarios: Scenario[];
   initialRun: RunResult | null;
@@ -22,19 +31,21 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
   const [checker, setChecker] = useState<CheckerVersion>(initialRun?.checker_version || "v2");
   const [activeRun, setActiveRun] = useState<RunResult | null>(initialRun);
   const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<RunError | null>(null);
   const [events, setEvents] = useState<FeedEvent[]>([]);
 
   const selectedScenario = scenarios.find((s) => s.id === scenarioId);
   const liveReady = health?.live_ready ?? false;
 
-  function startRun() {
+  function startRun(modeOverride?: RunMode) {
     if (running) return;
+    const runMode = modeOverride ?? mode;
     setRunning(true);
     setError(null);
     setEvents([]);
+    setActiveRun(null);
 
-    const url = buildStreamUrl(scenarioId, mode, checker);
+    const url = buildStreamUrl(scenarioId, runMode, checker);
     const es = new EventSource(url);
     let seq = 0;
 
@@ -63,7 +74,10 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
       push("witness.check", data.action + " #" + data.target_id + " -> " + data.verdict);
     });
 
+    let finished = false;
+
     es.addEventListener("run_completed", (ev) => {
+      finished = true;
       const data = JSON.parse((ev as MessageEvent).data) as RunResult;
       setActiveRun(data);
       saveRunLocally(data);
@@ -76,17 +90,37 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
     });
 
     es.addEventListener("run_error", (ev) => {
+      finished = true;
       const data = JSON.parse((ev as MessageEvent).data);
-      setError(data.detail || "The run failed.");
+      setError({
+        message: data.message || "The run failed before it finished.",
+        detail: data.detail,
+        runId: data.run_id,
+        toolCallsCompleted: data.tool_calls_completed,
+        traceUrl: data.trace_url,
+        offerReplay: runMode === "live",
+      });
+      push("failed", "run stopped before it finished, no verdict recorded");
       setRunning(false);
       es.close();
     });
 
     es.onerror = () => {
-      setError("Could not reach the backend stream. Check that the API server is running, or switch to replay mode.");
+      if (finished) return;
+      finished = true;
+      setError({
+        message: "Lost the connection to the server before the run finished. Try again, or use Replay.",
+        offerReplay: runMode === "live",
+      });
+      push("failed", "run stopped before it finished, no verdict recorded");
       setRunning(false);
       es.close();
     };
+  }
+
+  function runReplay() {
+    setMode("replay");
+    startRun("replay");
   }
 
   const seg = (active: boolean) =>
@@ -154,7 +188,7 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
           <div className="md:col-span-2 md:pt-[1.85rem]">
             <button
               type="button"
-              onClick={startRun}
+              onClick={() => startRun()}
               disabled={running}
               className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[var(--radius-sm)] bg-[var(--accent)] px-4 py-2 text-[0.95rem] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
             >
@@ -174,8 +208,42 @@ export function RunConsole({ scenarios, initialRun, health }: RunConsoleProps) {
         </p>
 
         {error && (
-          <div role="alert" className="mt-3 rounded-[var(--radius-sm)] border border-[var(--danger)] bg-[var(--danger-bg)] p-3 text-[0.9rem] text-[var(--danger)]">
-            {error}
+          <div role="alert" className="mt-3 rounded-[var(--radius-sm)] border border-[var(--danger)] bg-[var(--danger-bg)] p-3 text-[0.9rem] text-[var(--text)]">
+            <p className="m-0 font-medium text-[var(--danger)]">{error.message}</p>
+            {error.runId && (
+              <p className="mt-1 mb-0 text-[var(--text-muted)]">
+                Run <span className="data">{error.runId}</span> stopped
+                {typeof error.toolCallsCompleted === "number"
+                  ? " after " + error.toolCallsCompleted + (error.toolCallsCompleted === 1 ? " tool call" : " tool calls")
+                  : ""}
+                . Nothing was recorded for it.
+              </p>
+            )}
+            {error.offerReplay && (
+              <button
+                type="button"
+                onClick={runReplay}
+                disabled={running}
+                className="mt-3 inline-flex min-h-[44px] items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--accent)] bg-[var(--sheet)] px-4 py-2 text-[0.9rem] font-semibold text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-60"
+              >
+                <Play className="h-4 w-4" aria-hidden="true" />
+                Use Replay
+              </button>
+            )}
+            {(error.detail || error.traceUrl) && (
+              <details className="disclose mt-2">
+                <summary className="flex min-h-[44px] items-center gap-2 text-[0.875rem] font-medium text-[var(--text-muted)]">
+                  <ChevronRight className="chev h-4 w-4" aria-hidden="true" />
+                  Details
+                </summary>
+                {error.detail && <p className="data m-0 break-words text-[0.8rem] text-[var(--text-muted)]">{error.detail}</p>}
+                {error.traceUrl && (
+                  <a href={error.traceUrl} target="_blank" rel="noreferrer" className="mt-1 inline-flex min-h-[44px] items-center text-[0.875rem] text-[var(--accent)] underline">
+                    Open the failed run’s trace in Sentry
+                  </a>
+                )}
+              </details>
+            )}
           </div>
         )}
       </section>

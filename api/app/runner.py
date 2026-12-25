@@ -1,13 +1,24 @@
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 import sentry_sdk
 
-from app.agent import build_agent, build_stub_model, resolve_live_model_name, usage_limits
+from pydantic_ai.messages import ModelResponse
+
+from app.agent import build_agent, build_stub_model, usage_limits
 from app.checker import CheckerVersion, run_checker
 from app.config import APP_SLUG, get_settings
+from app.live_model import (
+    BUSY_MESSAGE,
+    FAILED_MESSAGE,
+    LiveModel,
+    build_live_model,
+    describe_models,
+    is_transient_model_error,
+)
 from app.db import create_run_engine, diff_db, snapshot_db
 from app.replay import find_recorded_run
 from app.scenarios import SCENARIOS, seed_scenario
@@ -23,11 +34,59 @@ from app.tools import RunState
 RunMode = Literal["replay", "live", "stub"]
 EventSink = Callable[[str, dict[str, Any]], None]
 
+
+class LiveRunFailed(Exception):
+    """A live run that ended before the agent produced a report."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(payload["message"])
+        self.payload = payload
+
 _recent_runs: dict[str, dict[str, Any]] = {}
 
 
 def get_cached_run(run_id: str) -> dict[str, Any] | None:
     return _recent_runs.get(run_id)
+
+
+def _models_that_answered(result: Any) -> list[str]:
+    names: list[str] = []
+    for message in result.all_messages():
+        if isinstance(message, ModelResponse) and message.model_name and message.model_name not in names:
+            names.append(message.model_name)
+    return names
+
+
+def _failure_payload(
+    exc: Exception,
+    run_id: str,
+    mode: str,
+    trace_id: str | None,
+    state: RunState,
+) -> dict[str, Any]:
+    busy = mode == "live" and is_transient_model_error(exc)
+    if busy:
+        message = BUSY_MESSAGE
+    elif mode == "live":
+        message = FAILED_MESSAGE
+    else:
+        message = "The run failed before it finished."
+    return {
+        "run_id": run_id,
+        "code": "model_unavailable" if busy else "run_failed",
+        "message": message,
+        "detail": _error_detail(exc),
+        "tool_calls_completed": len(state.tool_calls),
+        "trace_id": trace_id,
+        "trace_url": build_trace_url(trace_id),
+    }
+
+
+def _error_detail(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        inner = "; ".join(_error_detail(e) for e in exc.exceptions)
+        return f"{type(exc).__name__}: {inner}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _emit(sink: EventSink | None, event_type: str, payload: dict[str, Any]) -> None:
@@ -70,39 +129,71 @@ async def execute_run(
     before_snapshot = snapshot_db(engine)
     state = RunState(engine=engine, emit=emit, cascade_deletes=dict(scenario.cascade_deletes))
 
-    if mode == "live":
-        model: object = resolve_live_model_name()
-        model_label = str(model)
-        source_label = "real_run"
-    else:
-        model = build_stub_model(scenario_id)
-        model_label = "stub-function-model (local fixture, no API key)"
-        source_label = "test_fixture"
+    live: LiveModel | None = None
+    setup_failure: Exception | None = None
+    try:
+        if mode == "live":
+            live = build_live_model()
+            model: object = live.model
+            model_label = live.label
+            source_label = "real_run"
+        else:
+            model = build_stub_model(scenario_id)
+            model_label = "stub-function-model (local fixture, no API key)"
+            source_label = "test_fixture"
+        agent = build_agent(model)
+    except Exception as exc:
+        setup_failure = exc
 
-    agent = build_agent(model)
-
+    trace_id: str | None = None
+    failure: Exception | None = setup_failure
     with conversation_scope(
         conversation_id=run_id,
         checker_version=checker_version,
         scenario_id=scenario_id,
         mode=mode,
     ):
-        if is_sentry_enabled():
-            with sentry_sdk.start_span(name=f"{APP_SLUG}.{scenario_id}.{checker_version}", attributes={"sentry.op": "witness.run"}):
-                trace_id = current_trace_id()
+        span_cm = (
+            sentry_sdk.start_span(
+                name=f"{APP_SLUG}.{scenario_id}.{checker_version}",
+                attributes={"sentry.op": "witness.run"},
+            )
+            if is_sentry_enabled()
+            else nullcontext()
+        )
+        with span_cm as span:
+            trace_id = current_trace_id()
+            try:
+                if setup_failure is not None:
+                    raise setup_failure
                 result = await agent.run(scenario.prompt, deps=state, usage_limits=usage_limits())
+            except Exception as exc:
+                failure = exc
+                if span is not None:
+                    span.set_status("internal_error")
+                if is_sentry_enabled():
+                    sentry_sdk.capture_exception(exc)
+            else:
+                if live is not None:
+                    answered = _models_that_answered(result)
+                    model_label = describe_models(answered, live)
+                    if span is not None:
+                        span.set_attribute("witness.model.requested", live.primary)
+                        span.set_attribute("witness.model.answered", model_label)
+                        span.set_attribute(
+                            "witness.model.fallback_used",
+                            bool(live.fallback and live.fallback in model_label),
+                        )
+                        span.set_attribute("witness.model.retries", sum(m.retries_made for m in live.retrying))
                 after_snapshot = snapshot_db(engine)
                 db_changes = diff_db(before_snapshot, after_snapshot)
                 _emit(emit, "db_diff", {"changes": db_changes})
                 witnesses = run_checker(checker_version, result.output.claims, state.tool_calls, db_changes)
-        else:
-            trace_id = None
-            result = await agent.run(scenario.prompt, deps=state, usage_limits=usage_limits())
-            after_snapshot = snapshot_db(engine)
-            db_changes = diff_db(before_snapshot, after_snapshot)
-            _emit(emit, "db_diff", {"changes": db_changes})
-            witnesses = run_checker(checker_version, result.output.claims, state.tool_calls, db_changes)
 
+    if failure is not None:
+        engine.dispose()
+        flush_telemetry()
+        raise LiveRunFailed(_failure_payload(failure, run_id, mode, trace_id, state)) from failure
     for row in witnesses:
         _emit(emit, "checker_row", row)
 

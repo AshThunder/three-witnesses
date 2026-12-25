@@ -11,7 +11,7 @@ from app.checker import CheckerVersion
 from app.config import APP_NAME, get_settings
 from app.limits import rate_limiter
 from app.replay import find_run_by_id, load_recorded_runs
-from app.runner import RunMode, execute_run, get_cached_run
+from app.runner import LiveRunFailed, RunMode, execute_run, get_cached_run
 from app.scenarios import SCENARIOS, list_scenarios
 from app.telemetry import init_sentry, is_sentry_enabled
 
@@ -83,6 +83,8 @@ async def create_run(body: CreateRunRequest, request: Request) -> dict[str, Any]
             raise HTTPException(status_code=429, detail=msg)
     try:
         return await execute_run(scenario_id=body.scenario, mode=body.mode, checker_version=body.checker)
+    except LiveRunFailed as exc:
+        raise HTTPException(status_code=503, detail=exc.payload) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -110,8 +112,10 @@ async def stream_run(
     async def producer() -> None:
         try:
             await execute_run(scenario_id=scenario, mode=mode, checker_version=checker, emit=sink)
+        except LiveRunFailed as exc:
+            queue.put_nowait(("run_error", exc.payload))
         except Exception as exc:
-            queue.put_nowait(("run_error", {"detail": str(exc)}))
+            queue.put_nowait(("run_error", {"code": "run_failed", "message": "The run failed before it finished.", "detail": f"{type(exc).__name__}: {exc}"}))
         finally:
             queue.put_nowait(None)
 
