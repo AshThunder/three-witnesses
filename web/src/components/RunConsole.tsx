@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { ChevronRight, Play, RotateCcw } from "lucide-react";
-import { buildStreamUrl } from "@/lib/api";
+import { buildStreamUrl } from "@/lib/stream-url";
 import type { CheckerVersion, HealthInfo, RunMode, RunResult, Scenario } from "@/lib/types";
 import { EventFeed, type FeedEvent } from "./EventFeed";
 import { Statement } from "./Statement";
