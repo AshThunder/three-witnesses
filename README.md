@@ -44,4 +44,12 @@ cd web && pnpm typecheck && pnpm build
 
 ## Credits
 
-See `CREDITS.md` for font, icon, and library licenses.
+Fonts, all under the SIL Open Font License 1.1 and self-hosted through `next/font`:
+
+- **Literata** (TypeTogether), headings and quoted agent reports.
+- **IBM Plex Sans** (IBM Corp.), body text and controls.
+- **IBM Plex Mono** (IBM Corp.), tool output, database diffs and other data.
+
+Icons: **Lucide** (ISC License; portions from Feather, MIT License), via `lucide-react`. The ledger mark in the header is an inline SVG drawn for this project.
+
+Full list, including library licenses: `CREDITS.md`.
